@@ -194,6 +194,19 @@ impl CodegenBackend for CCodegenBackend {
         metadata: EncodedMetadata,
         outputs: &OutputFilenames,
     ) {
+        // RSX targets (arch "pdp11"): the final link is done by the
+        // RSX cross-tools pipeline (rsxcc -> macro11 -> link11/TKB), not by
+        // a host linker, and the host Makefile/native-stub export does not
+        // apply.  The C sources were already exported during codegen; skip
+        // the Makefile, the unwind symbol exports, and the link itself.
+        if sess.target.arch.desc() == "pdp11" {
+            eprintln!(
+                "rustc_codegen_c: RSX target - host Makefile and link skipped; \
+                 C sources are in the csources export"
+            );
+            return;
+        }
+
         // Emit the final Makefile with complete dependency info.
         write::emit_final_makefile(&codegen_results, outputs);
 
@@ -240,12 +253,15 @@ impl CodegenBackend for CCodegenBackend {
 impl ExtraBackendMethods for CCodegenBackend {
     fn codegen_allocator<'tcx>(
         &self,
-        _tcx: TyCtxt<'tcx>,
+        tcx: TyCtxt<'tcx>,
         module_name: &str,
         methods: &[AllocatorMethod],
     ) -> CModule {
-        let mut module = CModule::new(module_name.to_string());
-        allocator::codegen(_tcx, &mut module, module_name, methods);
+        let mut module = CModule::new(
+            module_name.to_string(),
+            crate::module::preamble_for_arch(tcx.sess.target.arch.desc()),
+        );
+        allocator::codegen(tcx, &mut module, module_name, methods);
         module
     }
 
@@ -447,7 +463,10 @@ impl WriteBackendMethods for CCodegenBackend {
         // For the C backend, "thin LTO" is a pass-through: reconstruct
         // the CModule from the serialized C source and compile it.
         let name = thin.name().to_string();
-        let mut module = CModule::new(name.clone());
+        // precompiled_source is set below, so to_c_source returns the
+        // serialized source verbatim and never renders `preamble`; the
+        // host preamble is a harmless placeholder here.
+        let mut module = CModule::new(name.clone(), crate::module::HOST_PREAMBLE);
         // The actual C source was serialized in prepare_thin; we store
         // it in the CModule for write::codegen to use.
         module.precompiled_source =

@@ -47,7 +47,10 @@ impl<'tcx> CodegenCx<'tcx> {
             codegen_unit,
             types: RefCell::new(types),
             values: RefCell::new(crate::values::ValueStore::new()),
-            module: RefCell::new(CModule::new(name.to_string())),
+            module: RefCell::new(CModule::new(
+                name.to_string(),
+                crate::module::preamble_for_arch(tcx.sess.target.arch.desc()),
+            )),
             instances: RefCell::new(FxHashMap::default()),
             vtables_cache: RefCell::new(FxHashMap::default()),
             statics_cache: RefCell::new(FxHashMap::default()),

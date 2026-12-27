@@ -9,6 +9,26 @@ use crate::c_ast::{CStmt, PrettyPrinter};
 use crate::types::{TypeRef, TypeStore};
 use crate::values::ValueStore;
 
+/// Host preamble: the default for every target except RSX.
+pub const HOST_PREAMBLE: &str = include_str!("c/preamble.c");
+
+/// Freestanding RSX-11M-Plus preamble (target arch "pdp11"): 16-bit
+/// pointer-width integers, no __int128/floats/TLS/weak/unwind, bitwise
+/// overflow helpers.  Kept in sync with the RSX cross-tools'
+/// rust/preamble/rsx_preamble.c.
+pub const RSX_PREAMBLE: &str = include_str!("c/rsx_preamble.c");
+
+/// Select the preamble for a target, keyed on `Arch::desc()` (the
+/// target spec's arch string).  "pdp11" gets the RSX preamble; every
+/// other target keeps the host preamble.
+pub fn preamble_for_arch(arch_desc: &str) -> &'static str {
+    if arch_desc == "pdp11" {
+        RSX_PREAMBLE
+    } else {
+        HOST_PREAMBLE
+    }
+}
+
 /// A basic block within a function.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct BasicBlockId(pub u32);
@@ -186,6 +206,8 @@ impl FunctionDef {
 /// The C module output.
 pub struct CModule {
     pub name: String,
+    /// Preamble C source, selected per target (see `preamble_for_arch`).
+    pub preamble: &'static str,
     /// Type store -- populated after codegen from CodegenCx.
     pub types: TypeStore,
     /// Value store -- populated after codegen from CodegenCx.
@@ -230,9 +252,10 @@ unsafe impl Send for CModule {}
 unsafe impl Sync for CModule {}
 
 impl CModule {
-    pub fn new(name: String) -> Self {
+    pub fn new(name: String, preamble: &'static str) -> Self {
         Self {
             name,
+            preamble,
             types: TypeStore::new(),
             values: ValueStore::new(),
             struct_defs: Vec::new(),
@@ -292,8 +315,10 @@ impl CModule {
         // We avoid function-declaring headers (string.h, stdlib.h, POSIX
         // headers) because our generated forward declarations may have
         // slightly different signatures (e.g. int64_t vs size_t) and would
-        // conflict.
-        s.push_str(include_str!("c/preamble.c"));
+        // conflict.  The preamble text itself is selected per target
+        // (`preamble_for_arch`): the host preamble, or the freestanding
+        // RSX preamble for arch "pdp11".
+        s.push_str(self.preamble);
 
         // Struct type definitions (auto-generated from TypeStore)
         for def in self.types.render_struct_defs() {

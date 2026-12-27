@@ -30,6 +30,28 @@ pub(crate) fn codegen(
         panic!("failed to write C source: {e}");
     }
 
+    // Copy C source to csources/ (before any host compilation: the
+    // export must survive even when the host compile/link is skipped
+    // or fails).
+    emit_csource_artifact(cgcx, &c_source, &module.name);
+
+    // RSX targets (arch "pdp11"): the generated C is compiled by the
+    // RSX cross-tools pipeline (rsxcc/xgcc -mdec-asm), not by the host
+    // compiler, and lib.rs::link skips the host link for RSX targets.
+    // No object is produced; the csources export above is the artifact.
+    if cgcx.target_arch == "pdp11" {
+        return CompiledModule {
+            name: module.name.clone(),
+            kind: module.kind,
+            object: None,
+            dwarf_object: None,
+            bytecode: None,
+            assembly: None,
+            llvm_ir: None,
+            links_from_incr_cache: vec![],
+        };
+    }
+
     // Compile .c to .o using system C compiler
     let obj_path = cgcx.output_filenames.temp_path_ext_for_cgu(
         "o",
@@ -91,9 +113,6 @@ pub(crate) fn codegen(
             panic!("failed to invoke C compiler `{cc}`: {e}");
         }
     }
-
-    // Copy C source to csources/
-    emit_csource_artifact(cgcx, &c_source, &module.name);
 
     CompiledModule {
         name: module.name.clone(),
