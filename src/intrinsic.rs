@@ -321,6 +321,31 @@ impl<'a, 'tcx> IntrinsicCallBuilderMethods<'tcx> for Builder<'a, 'tcx> {
             }
             sym::typed_swap_nonoverlapping => codegen_typed_swap(self, instance, args),
             sym::carrying_mul_add => codegen_carrying_mul_add(self, instance, args, result_dest),
+            sym::ptr_mask => {
+                // ptr_mask(ptr, mask): keep only the bits of `ptr` selected by
+                // `mask`.  Emit pointer-width integer arithmetic so the result
+                // is portable across pointer widths:
+                //   (T *)((uintptr_t)ptr & (uintptr_t)mask)
+                let ptr = args[0].immediate();
+                let mask = args[1].immediate();
+                let p = self.cx.render_value(ptr);
+                let m = self.cx.render_value(mask);
+                let uptr = self.cx.intern_type(CTypeKind::PtrWidth { signed: false });
+                let ct = self.cx.render_type(uptr);
+                let res_ty = self.backend_type(result_dest.layout);
+                let rt = self.cx.render_type(res_ty);
+                let expr = CExpr::cast(
+                    rt,
+                    CExpr::paren(CExpr::binop(
+                        CExpr::cast(ct.clone(), CExpr::var(&p)),
+                        CBinOp::BitAnd,
+                        CExpr::cast(ct, CExpr::var(&m)),
+                    )),
+                );
+                let result = self.new_temp_with_stmt(res_ty, expr);
+                self.store(result, result_dest.val.llval, result_dest.val.align);
+                Ok(())
+            }
             _ => Err(instance),
         }
     }
