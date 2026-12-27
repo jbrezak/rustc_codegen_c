@@ -530,7 +530,7 @@ impl<'tcx> StaticCodegenMethods for CodegenCx<'tcx> {
         let instance = Instance::mono(self.tcx, def_id);
         let sym = self.tcx.symbol_name(instance).name.to_string();
         let c_name = Self::sanitize_name(&sym);
-        let asm = Self::asm_label(&sym, &c_name);
+        let asm = self.asm_label(&sym, &c_name);
 
         let tls = if self.tcx.is_thread_local_static(def_id) {
             "_Thread_local "

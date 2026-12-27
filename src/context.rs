@@ -106,11 +106,26 @@ impl<'tcx> CodegenCx<'tcx> {
     /// symbol name differs from the sanitized C identifier.  This ensures
     /// the object file contains the exact Rust-mangled symbol name that
     /// the linker version script expects.
-    pub fn asm_label(original: &str, sanitized: &str) -> String {
+    ///
+    /// On Mach-O targets, plain C identifiers get a leading underscore in
+    /// the object file, but `__asm__` labels are used verbatim -- while
+    /// LLVM prepends the underscore automatically.  Mirror that here so
+    /// extern symbols carrying a `link_name` (e.g. libc's
+    /// `realpath$DARWIN_EXTSN`) resolve against system libraries.
+    pub fn asm_label(&self, original: &str, sanitized: &str) -> String {
         if original == sanitized {
             String::new()
         } else {
-            format!(" __asm__(\"{}\")", original)
+            let macho = matches!(
+                self.tcx.sess.target.binary_format,
+                rustc_target::spec::BinaryFormat::MachO
+            );
+            let label = if macho && !original.starts_with('_') {
+                format!("_{original}")
+            } else {
+                original.to_string()
+            };
+            format!(" __asm__(\"{}\")", label)
         }
     }
 
@@ -136,7 +151,7 @@ impl<'tcx> CodegenCx<'tcx> {
         } else {
             ""
         };
-        let asm = Self::asm_label(original_name, c_name);
+        let asm = self.asm_label(original_name, c_name);
         if is_weak {
             self.module.borrow_mut().add_global_decl(
                 c_name,
@@ -223,7 +238,7 @@ impl<'tcx> CodegenCx<'tcx> {
         module.struct_defs.push(format!(
             "#pragma pack(push, 1)\nstruct {struct_name} {{ {fields_str} }};\n#pragma pack(pop)"
         ));
-        let asm = Self::asm_label(original_name, c_name);
+        let asm = self.asm_label(original_name, c_name);
         module.add_global_decl(
             c_name,
             format!("extern {tls}struct {struct_name} {c_name}{asm};"),
@@ -338,7 +353,7 @@ impl<'tcx> MiscCodegenMethods<'tcx> for CodegenCx<'tcx> {
         // Emit forward declaration.
         let ret_ty = crate::type_of::fn_abi_ret_type(self, fn_abi);
         let ret_str = self.render_type(ret_ty);
-        let asm = Self::asm_label(&sym, &c_name);
+        let asm = self.asm_label(&sym, &c_name);
         // Emit full typed parameter declarations for all functions.
         // This ensures the C compiler knows the correct ABI for each
         // parameter (e.g., float in FP registers vs integer in GP registers).
@@ -584,7 +599,7 @@ impl<'tcx> PreDefineCodegenMethods<'tcx> for CodegenCx<'tcx> {
         );
         let linkage_prefix = if is_internal { "static " } else { "" };
         let static_kw = linkage_prefix;
-        let asm = Self::asm_label(symbol_name, &c_name);
+        let asm = self.asm_label(symbol_name, &c_name);
         let decl = format!("{static_kw}{ret_str} {c_name}({params_joined}){asm};");
         {
             let mut module = self.module.borrow_mut();
