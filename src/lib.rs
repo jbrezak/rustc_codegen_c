@@ -29,7 +29,7 @@ use rustc_metadata::EncodedMetadata;
 use rustc_middle::dep_graph::{self, WorkProduct, WorkProductId};
 use rustc_middle::ty::TyCtxt;
 use rustc_session::Session;
-use rustc_session::config::{OutputFilenames, PrintRequest};
+use rustc_session::config::{OutFileName, OutputFilenames, OutputType, PrintRequest};
 use rustc_span::Symbol;
 
 mod allocator;
@@ -199,10 +199,31 @@ impl CodegenBackend for CCodegenBackend {
         // a host linker, and the host Makefile/native-stub export does not
         // apply.  The C sources were already exported during codegen; skip
         // the Makefile, the unwind symbol exports, and the link itself.
+        //
+        // Crate metadata is retained on the host (handoff: "retain crate
+        // metadata separate from RSX object production"): the rmeta lets
+        // downstream crates type-check against this crate's API while the
+        // code itself lives in the exported C and is linked by the RSX
+        // pipeline.  Write it exactly where --emit=metadata would.
         if sess.target.arch.desc() == "pdp11" {
+            let wants_metadata = codegen_results
+                .crate_info
+                .crate_types
+                .iter()
+                .any(|t| t.has_metadata());
+            if wants_metadata {
+                if let OutFileName::Real(path) = outputs.path(OutputType::Metadata) {
+                    if let Err(e) = std::fs::write(&path, metadata.full()) {
+                        sess.dcx().fatal(format!(
+                            "rustc_codegen_c: cannot write RSX crate metadata to {}: {e}",
+                            path.display()
+                        ));
+                    }
+                }
+            }
             eprintln!(
                 "rustc_codegen_c: RSX target - host Makefile and link skipped; \
-                 C sources are in the csources export"
+                 C sources are in the csources export, metadata in the rmeta"
             );
             return;
         }
