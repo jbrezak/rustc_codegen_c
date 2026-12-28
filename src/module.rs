@@ -319,6 +319,13 @@ impl CModule {
         // (`preamble_for_arch`): the host preamble, or the freestanding
         // RSX preamble for arch "pdp11".
         s.push_str(self.preamble);
+        // Guarantee a line break before the first generated item: a
+        // preamble whose last line is a preprocessor directive (e.g.
+        // the RSX preamble's trailing `#endif`) would otherwise swallow
+        // the item sitting on the same line.
+        if !self.preamble.ends_with('\n') {
+            s.push('\n');
+        }
 
         // Struct type definitions (auto-generated from TypeStore)
         for def in self.types.render_struct_defs() {

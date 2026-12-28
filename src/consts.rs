@@ -391,6 +391,17 @@ impl<'tcx> ConstCodegenMethods for CodegenCx<'tcx> {
             let mut inits = Vec::new();
             let mut pos = 0usize;
             let mut field_idx = 0usize;
+            // Natural-C-layout simulation: does the field sequence need
+            // #pragma pack(1) to land on the alloc's offsets?  Byte-array
+            // padding in front of a pointer field (or an odd-length gap
+            // between pointers) makes the compiler insert alignment
+            // padding the alloc does not have.  When the natural layout
+            // already matches, the pragma is omitted - and must be:
+            // xgcc pdp11 cannot emit symbol-bearing initializers inside
+            // packed structs ("initializer for integer/fixed-point value
+            // is too complicated", varasm.cc output_constant).
+            let mut nat_pos = 0usize;
+            let mut need_pack = false;
 
             for &(reloc_offset, prov) in provenance.ptrs().iter() {
                 let reloc_off = reloc_offset.bytes() as usize;
@@ -404,6 +415,10 @@ impl<'tcx> ConstCodegenMethods for CodegenCx<'tcx> {
                     fields.push(format!("  unsigned char f{field_idx}[{pad_len}];"));
                     inits.push(format!("  .f{field_idx} = {{ {} }}", hex.join(", ")));
                     field_idx += 1;
+                    if nat_pos != pos {
+                        need_pack = true;
+                    }
+                    nat_pos += pad_len;
                 }
 
                 // Pointer field
@@ -411,6 +426,7 @@ impl<'tcx> ConstCodegenMethods for CodegenCx<'tcx> {
                     reloc_off..(reloc_off + pointer_size),
                 );
                 let ptr_offset = match pointer_size {
+                    2 => u16::from_le_bytes(ptr_bytes.try_into().unwrap_or([0u8; 2])) as u64,
                     4 => u32::from_le_bytes(ptr_bytes.try_into().unwrap_or([0u8; 4])) as u64,
                     8 => u64::from_le_bytes(ptr_bytes.try_into().unwrap_or([0u8; 8])),
                     _ => panic!("unsupported pointer size: {pointer_size}"),
@@ -474,6 +490,14 @@ impl<'tcx> ConstCodegenMethods for CodegenCx<'tcx> {
                 fields.push(format!("  void *f{field_idx};"));
                 inits.push(format!("  .f{field_idx} = {target}"));
                 field_idx += 1;
+                // Pointer fields align to the pointer size (2/4/8):
+                // round the natural position up and compare with the
+                // alloc offset.
+                nat_pos = (nat_pos + pointer_size - 1) / pointer_size * pointer_size;
+                if nat_pos != reloc_off {
+                    need_pack = true;
+                }
+                nat_pos += pointer_size;
                 pos = reloc_off + pointer_size;
             }
 
@@ -487,11 +511,19 @@ impl<'tcx> ConstCodegenMethods for CodegenCx<'tcx> {
                 inits.push(format!("  .f{field_idx} = {{ {} }}", hex.join(", ")));
             }
 
-            let decl = format!(
-                "#pragma pack(push, 1)\nstatic const struct {{ {fields} }} {name} = {{ {inits} }};\n#pragma pack(pop)",
-                fields = fields.join(" "),
-                inits = inits.join(", "),
-            );
+            let decl = if need_pack {
+                format!(
+                    "#pragma pack(push, 1)\nstatic const struct {{ {fields} }} {name} = {{ {inits} }};\n#pragma pack(pop)",
+                    fields = fields.join(" "),
+                    inits = inits.join(", "),
+                )
+            } else {
+                format!(
+                    "static const struct {{ {fields} }} {name} = {{ {inits} }};",
+                    fields = fields.join(" "),
+                    inits = inits.join(", "),
+                )
+            };
             self.module.borrow_mut().data_sections.push(decl);
         }
 
@@ -590,6 +622,7 @@ impl<'tcx> StaticCodegenMethods for CodegenCx<'tcx> {
                         reloc_off..(reloc_off + pointer_size),
                     );
                     let ptr_offset = match pointer_size {
+                        2 => u16::from_le_bytes(ptr_bytes.try_into().unwrap_or([0u8; 2])) as u64,
                         4 => u32::from_le_bytes(ptr_bytes.try_into().unwrap_or([0u8; 4])) as u64,
                         8 => u64::from_le_bytes(ptr_bytes.try_into().unwrap_or([0u8; 8])),
                         _ => panic!("unsupported pointer size: {pointer_size}"),
