@@ -3,9 +3,10 @@
 use rustc_abi::Size;
 use rustc_codegen_ssa::traits::*;
 use rustc_hir::def_id::DefId;
+use rustc_hir::Node;
 use rustc_middle::mir::interpret;
-use rustc_middle::ty::Instance;
 use rustc_middle::ty::layout::HasTypingEnv;
+use rustc_middle::ty::{self, Instance, Ty};
 
 use crate::context::CodegenCx;
 use crate::types::{CTypeKind, TypeRef};
@@ -18,6 +19,126 @@ fn sign_extend_to_i128(val: u128, bits: u32) -> i128 {
     } else {
         let shift = 128 - bits;
         ((val as i128) << shift) >> shift
+    }
+}
+
+/// True when a scalar's memory image is a multi-word integer on this
+/// target - wider than one 16-bit word, so rustc's little-endian const
+/// image disagrees with the native xgcc scalar layout.  Covers u32/i32,
+/// u64/i64, u128/i128 and `char` (whose rustc_abi primitive is
+/// Int(I32)); single-word integers, bool, pointers and floats are
+/// excluded (float word order is unmeasured - README open item 6).
+fn is_multiword_int_scalar(sc: &rustc_abi::Scalar, cx: &CodegenCx<'_>) -> bool {
+    sc.size(cx).bytes() >= 4 && matches!(sc.primitive(), rustc_abi::Primitive::Int(..))
+}
+
+/// Reverse the 16-bit words of a multi-word scalar image in place: the
+/// native xgcc layout stores the most significant word first, each word
+/// little-endian, while rustc's const image is the reverse word order.
+/// Bytes within each word keep their (LE) positions.  Out-of-bounds
+/// ranges are left untouched (the walk should never produce one).
+fn reverse_scalar_words(bytes: &mut [u8], base: usize, size: usize) {
+    let words = size / 2;
+    if words < 2 || base + size > bytes.len() {
+        return;
+    }
+    for i in 0..words / 2 {
+        let j = words - 1 - i;
+        let (lo, hi) = (base + i * 2, base + j * 2);
+        bytes.swap(lo, hi);
+        bytes.swap(lo + 1, hi + 1);
+    }
+}
+
+/// Re-encode a static's const image to the native scalar layout
+/// (approach-2, README open item 6): rustc const-eval stores multi-word
+/// scalars little-endian, but the runtime scalar contract for this target
+/// is the native xgcc representation (high word first, LE within word),
+/// so the two byte views silently disagree for values wider than one
+/// word.  The walk is type-driven and element-granular: only scalar
+/// images of 4+ bytes get their words reversed; byte data, single-word
+/// scalars, pointers and floats stay positional.
+///
+/// Documented gaps (images stay rustc LE, unchanged from before this
+/// walk): the caller gates on pdp11 (host targets are little-endian,
+/// where the two views agree) and on statics whose HIR node is a plain
+/// item (query-synthesized statics carry Node::Synthetic, which
+/// `type_of` rejects); enum payloads (variant/tag encodings vary; on
+/// this target the tag is pointer-sized = single word); unions
+/// (overlapping fields would be reversed twice); and nested
+/// allocations materialized without a type (`const_data_from_alloc` -
+/// the byte-string class).
+fn reencode_static_image<'tcx>(
+    cx: &CodegenCx<'tcx>,
+    ty: Ty<'tcx>,
+    bytes: &mut [u8],
+) {
+    reencode_at(cx, ty, bytes, 0);
+}
+
+fn reencode_at<'tcx>(
+    cx: &CodegenCx<'tcx>,
+    ty: Ty<'tcx>,
+    bytes: &mut [u8],
+    base: usize,
+) {
+    let Ok(layout) = cx.tcx.layout_of(cx.typing_env().as_query_input(ty)) else {
+        // Unrepresentable (fn pointer, ZST, ...): nothing to re-encode.
+        return;
+    };
+    if let ty::Adt(adt, _) = ty.kind() {
+        if adt.is_union() {
+            // Overlapping fields: the byte view is ambiguous (the active
+            // field may be a byte array), so leave the image as-is.
+            return;
+        }
+    }
+    if let rustc_abi::BackendRepr::Scalar(sc) = layout.backend_repr {
+        if is_multiword_int_scalar(&sc, cx) {
+            reverse_scalar_words(bytes, base, sc.size(cx).bytes() as usize);
+        }
+        return;
+    }
+    match ty.kind() {
+        ty::Array(elem, n) => {
+            let Some(count) = n.try_to_target_usize(cx.tcx) else {
+                return;
+            };
+            let rustc_abi::FieldsShape::Array { stride, .. } = &layout.fields else {
+                return;
+            };
+            let stride = stride.bytes() as usize;
+            for i in 0..count as usize {
+                reencode_at(cx, *elem, bytes, base + stride * i);
+            }
+        }
+        ty::Slice(elem) => {
+            let Ok(el) = cx.tcx.layout_of(cx.typing_env().as_query_input(*elem)) else {
+                return;
+            };
+            let esz = el.size.bytes() as usize;
+            if esz == 0 {
+                return;
+            }
+            for i in 0..layout.size.bytes() as usize / esz {
+                reencode_at(cx, *elem, bytes, base + esz * i);
+            }
+        }
+        ty::Adt(adt, args) if !adt.is_enum() && !adt.is_union() => {
+            let var = adt.non_enum_variant();
+            let shape = &layout.fields;
+            for (i, field) in var.fields.iter().enumerate() {
+                let fty = field.ty(cx.tcx, args);
+                reencode_at(cx, fty, bytes, base + shape.offset(i).bytes() as usize);
+            }
+        }
+        ty::Tuple(tys) => {
+            let shape = &layout.fields;
+            for (i, fty) in tys.iter().enumerate() {
+                reencode_at(cx, fty, bytes, base + shape.offset(i).bytes() as usize);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -578,6 +699,36 @@ impl<'tcx> StaticCodegenMethods for CodegenCx<'tcx> {
             let has_relocs = !provenance.ptrs().is_empty();
             let alloc_len = init.len();
 
+            // Native scalar layout re-encoding (approach-2, README open
+            // item 6): rustc's const image stores multi-word scalars
+            // little-endian, but the pdp11 native xgcc scalar layout is
+            // high word first (LE within word), and the two byte views
+            // disagree for values wider than one word.  The re-encode is
+            // pdp11-only: host targets are little-endian, where the
+            // native and rustc views agree and swapping would corrupt
+            // every multi-word static (this backend compiles host code
+            // too - the bootstrap tools go through it).  Build a
+            // re-encoded copy of the image (type-driven; see
+            // reencode_static_image) and emit every hex run - byte
+            // array, struct padding, trailing bytes - from it.
+            // Pointer-valued bytes are irrelevant here (relocations are
+            // substituted with symbol references); ptr_offset extraction
+            // below still reads the original provenance bytes.
+            let mut image: Vec<u8> =
+                init.inspect_with_uninit_and_ptr_outside_interpreter(0..alloc_len).to_vec();
+            if self.tcx.sess.target.arch.desc() == "pdp11" {
+                // type_of is not safe on every static's HIR node:
+                // macro/query-synthesized statics carry Node::Synthetic,
+                // which type_of's match rejects with a bug!() (bstr's
+                // ALIGNED tables).  Only plain items have a queryable
+                // type; anything else keeps the rustc LE image (a
+                // documented gap in reencode_static_image).
+                if let Some(Node::Item(_)) = self.tcx.hir_get_if_local(def_id) {
+                    let ty = self.tcx.type_of(def_id).instantiate_identity();
+                    reencode_static_image(self, ty, &mut image);
+                }
+            }
+
             // Use the allocation's actual alignment (not just pointer size).
             // Types with #[repr(align(N))] need N-byte alignment.
             let actual_align = init.align.bytes().max(pointer_size as u64);
@@ -586,9 +737,7 @@ impl<'tcx> StaticCodegenMethods for CodegenCx<'tcx> {
                 format!("{tls}uint8_t {c_name}[0]{asm};")
             } else if !has_relocs {
                 // No relocations: emit as byte array with initializer
-                let data =
-                    init.get_bytes_unchecked(interpret::alloc_range(Size::ZERO, init.size()));
-                let hex: Vec<_> = data.iter().map(|b| format!("0x{b:02x}")).collect();
+                let hex: Vec<_> = image.iter().map(|b| format!("0x{b:02x}")).collect();
                 format!(
                     "_Alignas({actual_align}) {tls}uint8_t {c_name}[{alloc_len}]{asm} = {{ {} }};",
                     hex.join(", ")
@@ -606,11 +755,12 @@ impl<'tcx> StaticCodegenMethods for CodegenCx<'tcx> {
                 for &(reloc_offset, prov) in provenance.ptrs().iter() {
                     let reloc_off = reloc_offset.bytes() as usize;
 
-                    // Padding bytes before this pointer
+                    // Padding bytes before this pointer (from the
+                    // re-encoded image, so multi-word scalars in the gap
+                    // carry the native scalar layout)
                     if reloc_off > pos {
                         let pad_len = reloc_off - pos;
-                        let pad_bytes =
-                            init.inspect_with_uninit_and_ptr_outside_interpreter(pos..reloc_off);
+                        let pad_bytes = &image[pos..reloc_off];
                         let hex: Vec<_> = pad_bytes.iter().map(|b| format!("0x{b:02x}")).collect();
                         fields.push(format!("unsigned char f{field_idx}[{pad_len}]"));
                         inits.push(format!(".f{field_idx} = {{ {} }}", hex.join(", ")));
@@ -689,11 +839,10 @@ impl<'tcx> StaticCodegenMethods for CodegenCx<'tcx> {
                     pos = reloc_off + pointer_size;
                 }
 
-                // Trailing bytes
+                // Trailing bytes (from the re-encoded image)
                 if pos < alloc_len {
                     let trail_len = alloc_len - pos;
-                    let trail_bytes =
-                        init.inspect_with_uninit_and_ptr_outside_interpreter(pos..alloc_len);
+                    let trail_bytes = &image[pos..alloc_len];
                     let hex: Vec<_> = trail_bytes.iter().map(|b| format!("0x{b:02x}")).collect();
                     fields.push(format!("unsigned char f{field_idx}[{trail_len}]"));
                     inits.push(format!(".f{field_idx} = {{ {} }}", hex.join(", ")));
